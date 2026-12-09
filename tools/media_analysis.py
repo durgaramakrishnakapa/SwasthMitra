@@ -1,21 +1,51 @@
 import io
 import logging
 import os
+import re
 import tempfile
 
 import cv2
 import google.generativeai as genai
-import numpy as np
 import requests
 from langchain_core.tools import tool
 from PIL import Image
 from PyPDF2 import PdfReader
 
 from config.settings import settings
+from services.gemini_keys import call_with_gemini_fallback
 
 logger = logging.getLogger(__name__)
-genai.configure(api_key=settings.GEMINI_API_KEY)
-_model = genai.GenerativeModel(settings.GEMINI_MODEL)
+
+
+def _generate(contents) -> str:
+    def _once(api_key: str) -> str:
+        genai.configure(api_key=api_key)
+        model = genai.GenerativeModel(settings.GEMINI_MODEL)
+        return model.generate_content(contents).text
+
+    return call_with_gemini_fallback(_once, action="Media analysis")
+
+_FORMAT_RULES = (
+    "Format for WhatsApp: short paragraphs, • bullets, highlight key findings with CAPS, "
+    "use 1-2 emojis (🩺 💡). NEVER use asterisks * anywhere. "
+    "Do NOT say you are an AI or not a doctor. Do NOT add disclaimers."
+)
+
+
+def _strip_stars(text: str) -> str:
+    return re.sub(r"\*+", "", text or "").strip()
+
+
+def _download(url: str) -> bytes:
+    headers = {"User-Agent": "SwasthMitra/1.0", "ngrok-skip-browser-warning": "true"}
+    auth = None
+    # Vonage media URLs often need basic auth
+    if "nexmo" in url or "vonage" in url:
+        if settings.VONAGE_API_KEY and settings.VONAGE_API_SECRET:
+            auth = (settings.VONAGE_API_KEY, settings.VONAGE_API_SECRET)
+    response = requests.get(url, headers=headers, auth=auth, timeout=60)
+    response.raise_for_status()
+    return response.content
 
 
 def _extract_video_frame(video_path: str):
@@ -36,39 +66,36 @@ def _extract_video_frame(video_path: str):
 
 
 def _analyze_pdf(url: str) -> str:
-    response = requests.get(url, timeout=30)
-    response.raise_for_status()
-    reader = PdfReader(io.BytesIO(response.content))
+    data = _download(url)
+    reader = PdfReader(io.BytesIO(data))
     text = "".join(page.extract_text() or "" for page in reader.pages)
     if not text.strip():
         return "Could not extract text from this PDF."
     prompt = (
-        "You are a medical document analyst. Summarize this report for a patient on WhatsApp. "
-        "Highlight key findings, abnormal values, and recommended follow-ups. "
-        "Remind this is not a diagnosis.\n\nReport:\n" + text[:8000]
+        "You are a careful medical document analyst helping a patient on WhatsApp. "
+        "Summarize key findings, abnormal values, and next steps.\n"
+        f"{_FORMAT_RULES}\n\nReport:\n{text[:8000]}"
     )
-    return _model.generate_content(prompt).text
+    return _strip_stars(_generate(prompt))
 
 
 def _analyze_image(url: str) -> str:
-    response = requests.get(url, timeout=30)
-    response.raise_for_status()
-    img = Image.open(io.BytesIO(response.content))
+    data = _download(url)
+    img = Image.open(io.BytesIO(data))
     prompt = [
-        "You are a medical image analyst. Describe visible health-related findings in plain language. "
-        "Note limitations — this is not a diagnosis. Format for WhatsApp with bullet points.",
+        "You are a careful medical image analyst. Describe visible health-related findings "
+        "in plain language. Note limits of photo-based review.\n" + _FORMAT_RULES,
         img,
     ]
-    return _model.generate_content(prompt).text
+    return _strip_stars(_generate(prompt))
 
 
 def _analyze_video(url: str) -> str:
     temp_path = ""
     try:
-        response = requests.get(url, timeout=60)
-        response.raise_for_status()
+        data = _download(url)
         with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
-            tmp.write(response.content)
+            tmp.write(data)
             temp_path = tmp.name
 
         frame = _extract_video_frame(temp_path)
@@ -76,11 +103,11 @@ def _analyze_video(url: str) -> str:
             return "Could not extract a clear frame from the video."
         img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
         prompt = [
-            "Analyze this medical video frame. Describe any visible health concerns. "
-            "This is not a diagnosis — format for WhatsApp.",
+            "Analyze this medical video frame with Gemini multimodal vision. "
+            "Describe any visible health concerns carefully.\n" + _FORMAT_RULES,
             img,
         ]
-        return _model.generate_content(prompt).text
+        return _strip_stars(_generate(prompt))
     finally:
         if temp_path and os.path.exists(temp_path):
             os.unlink(temp_path)
@@ -88,15 +115,27 @@ def _analyze_video(url: str) -> str:
 
 @tool
 def analyze_medical_media(media_url: str, media_type: str = "auto") -> str:
-    """Analyze a medical image, PDF report, prescription, or video from a URL.
-    Use when the user uploads or shares medical documents for review."""
+    """Analyze a medical image, video, PDF report, or prescription using Gemini multimodal vision.
+    Call whenever the user uploads or shares media for health review."""
     try:
-        lowered = media_url.lower()
-        if media_type == "pdf" or ".pdf" in lowered or "pdf" in media_type:
-            return _analyze_pdf(media_url)
-        if media_type == "video" or any(ext in lowered for ext in (".mp4", ".mov", ".avi", "video")):
+        lowered = (media_url + " " + media_type).lower()
+        if "pdf" in lowered or media_type == "file":
+            # Prefer PDF path when clearly a PDF; otherwise try image
+            if ".pdf" in media_url.lower() or media_type == "pdf":
+                return _analyze_pdf(media_url)
+        if media_type.startswith("video") or any(
+            ext in lowered for ext in (".mp4", ".mov", ".avi", "video")
+        ):
             return _analyze_video(media_url)
-        return _analyze_image(media_url)
+        if media_type.startswith("image") or any(
+            ext in lowered for ext in (".jpg", ".jpeg", ".png", ".webp", "image")
+        ):
+            return _analyze_image(media_url)
+        # Fallback: try image, then PDF
+        try:
+            return _analyze_image(media_url)
+        except Exception:
+            return _analyze_pdf(media_url)
     except Exception as exc:
         logger.error("Media analysis failed: %s", exc)
         return f"Sorry, I couldn't analyze that file: {exc}"

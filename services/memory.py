@@ -1,7 +1,6 @@
 import json
 import logging
 import os
-import re
 from datetime import datetime
 from typing import Any
 
@@ -70,33 +69,6 @@ class MemoryService:
         max_messages = settings.MAX_HISTORY_TURNS * 2
         histories[user_id] = histories[user_id][-max_messages:]
         self._save(self.history_path, histories)
-
-        self._extract_profile_from_message(user_id, user_message)
-
-    def _extract_profile_from_message(self, user_id: str, message: str) -> None:
-        text = message.lower().strip()
-        updates: dict[str, str] = {}
-
-        name_match = re.search(r"(?:my name is|i am|i'm|this is)\s+([a-zA-Z]+)", text)
-        if name_match:
-            updates["name"] = name_match.group(1).capitalize()
-
-        location_match = re.search(
-            r"(?:i am in|i live in|located in|from|near|in)\s+([a-zA-Z\s,]+?)(?:\.|$|,|\s+and|\s+but)",
-            text,
-        )
-        if location_match and len(location_match.group(1).strip()) < 40:
-            updates["location"] = location_match.group(1).strip().title()
-
-        symptom_keywords = [
-            "headache", "fever", "pain", "cough", "vomiting", "dizziness",
-            "rash", "breathing", "chest", "stomach", "diabetes", "bp", "blood pressure",
-        ]
-        if any(kw in text for kw in symptom_keywords):
-            updates["symptoms"] = message[:200]
-
-        if updates:
-            self.update_profile(user_id, **updates)
 
     def history_to_messages(self, user_id: str) -> list[BaseMessage]:
         messages: list[BaseMessage] = []
